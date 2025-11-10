@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "@tanstack/react-query": "^5.90.7"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.9.1"
+  }
+}

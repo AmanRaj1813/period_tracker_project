@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from "react";
-import { fetchUpcomingNotifications } from "../services/api";
+import {
+  fetchUpcomingNotifications,
+  fetchAllNotifications,
+  markNotificationRead,
+  snoozeNotification,
+} from "../services/api";
 import {
   Box,
   Card,
@@ -8,25 +13,55 @@ import {
   Button,
   Stack,
 } from "@mui/material";
-
-export default function NotificationCenter() {
+import Paper from "@mui/material/Paper";
+export default function NotificationCenter({ user }) {
+  if (!user) {
+    return (
+      <Paper sx={{ p: 4, mt: 4 }}>
+        <Typography variant="h5">
+          Please log in to view the Notifications.
+        </Typography>
+      </Paper>
+    );
+  }
   const [items, setItems] = useState([]);
+  const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
     load();
-  }, []);
+    // Poll for notifications every 30 seconds
+    const interval = setInterval(load, 30000);
+    return () => clearInterval(interval);
+  }, [showAll]);
   const load = async () => {
     try {
-      const res = await fetchUpcomingNotifications();
+      const res = showAll
+        ? await fetchAllNotifications()
+        : await fetchUpcomingNotifications();
       setItems(res.data || []);
     } catch (e) {
       console.error(e);
     }
   };
 
-  const markRead = (id) => {
-    // simple read removal from list locally — ideally call backend to update.
-    setItems((prev) => prev.filter((i) => i.id !== id));
+  const markRead = async (id) => {
+    try {
+      await markNotificationRead(id);
+      setItems((prev) => prev.filter((i) => i.id !== id));
+    } catch (e) {
+      console.error(e);
+    }
+  };
+
+  const handleSnooze = async (id) => {
+    try {
+      // default snooze 60 minutes
+      await snoozeNotification(id, 60);
+      // reload list to reflect new schedule
+      load();
+    } catch (e) {
+      console.error(e);
+    }
   };
 
   return (
@@ -35,6 +70,11 @@ export default function NotificationCenter() {
         Notifications
       </Typography>
       <Stack spacing={2}>
+        <Box sx={{ display: "flex", justifyContent: "flex-end" }}>
+          <Button size="small" onClick={() => setShowAll((s) => !s)}>
+            {showAll ? "Show Upcoming" : "Show All"}
+          </Button>
+        </Box>
         {items.length === 0 && (
           <Typography>No upcoming notifications</Typography>
         )}
@@ -48,10 +88,16 @@ export default function NotificationCenter() {
                 {it.scheduled_for ?? it.sent_at}
               </Typography>
               <Box sx={{ mt: 1 }}>
-                <Button size="small" onClick={() => markRead(it.id)}>
-                  Dismiss
+                <Button
+                  size="small"
+                  onClick={() => markRead(it.id)}
+                  disabled={it.is_read}
+                >
+                  {it.is_read ? "Read" : "Dismiss"}
                 </Button>
-                <Button size="small">Snooze</Button>
+                <Button size="small" onClick={() => handleSnooze(it.id)}>
+                  Snooze 60m
+                </Button>
               </Box>
             </CardContent>
           </Card>

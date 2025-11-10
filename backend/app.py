@@ -1,163 +1,115 @@
-import os
-from datetime import datetime
-from flask import Flask, jsonify, request
-from flask_migrate import Migrate
-from flask_jwt_extended import (
-    JWTManager, create_access_token, jwt_required, get_jwt_identity
-)
-from models import db, User, Cycle, Symptom, Reminder
-from schemas import CycleSchema, SymptomSchema, ReminderSchema, UserSchema
-from werkzeug.security import generate_password_hash, check_password_hash
-from dotenv import load_dotenv
-from flask_cors import CORS
+from flask import Flask, jsonify, send_from_directory, request
 from config import Config
+from extensions import db, jwt, cors
+from flask_mail import Mail
+from flask_migrate import Migrate
+import os
+from werkzeug.exceptions import HTTPException, NotFound
+from flask_jwt_extended.exceptions import JWTExtendedException
+from models import User
+from routes.user import user_bp
+from routes.cycle import cycle_bp
+from routes.symptom import symptom_bp
+from routes.reminder import reminder_bp
+from routes.insights import insights_bp
+from routes.notifications import notifications_bp
 
-load_dotenv()
 
+mail = Mail()
+migrate = Migrate()
+ 
 def create_app():
-    app = Flask(__name__)
+    # Set path for React frontend
+    static_folder = os.path.abspath(os.path.join(os.path.dirname(__file__), '../hersync-main/dist'))
+    app = Flask(__name__, static_folder=static_folder, static_url_path='/')
     app.config.from_object(Config)
-    CORS(app, resources={r"/api/*": {"origins": "*"}})
-    app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv('DATABASE_URI', 'sqlite:///period_tracker.db')
-    app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-    app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'dev-secret')
-    app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'jwt-secret')
 
+    # Fallback: Add CORS headers to all API responses (for dev)
+    @app.after_request
+    def add_cors_headers(response):
+        if request.path.startswith('/api/'):
+            response.headers['Access-Control-Allow-Origin'] = request.headers.get('Origin', '*')
+            response.headers['Access-Control-Allow-Credentials'] = 'true'
+            response.headers['Access-Control-Allow-Headers'] = 'Content-Type,Authorization'
+            response.headers['Access-Control-Allow-Methods'] = 'GET,POST,PUT,DELETE,OPTIONS'
+        return response
+
+    # Initialize extensions
     db.init_app(app)
-    migrate = Migrate(app, db)
-    jwt = JWTManager(app)
+    jwt.init_app(app)
+    # Enable CORS for local frontend (Vite) and fallback to allow all for dev
+    cors.init_app(app, resources={r"/api/*": {"origins": ["http://localhost:5173", "http://127.0.0.1:5173", "*"]}}, supports_credentials=True)
+    mail.init_app(app)
+    migrate.init_app(app, db)
+ 
+    # Register Blueprints centrally (this is the ONLY place to register blueprints)
+    from routes import register_routes
+    register_routes(app)
+ 
+    # ----------------------- Global Exception Handler -----------------------
+    @app.errorhandler(Exception)
+    def handle_global_exception(e):
+        import traceback
+        traceback.print_exc()  # log full traceback
+        # Let NotFound fall through to its own handler
+        if isinstance(e, HTTPException):
+            # If it's a 404 NotFound, let the specific handler manage it
+            if isinstance(e, NotFound):
+                raise e
 
-    cycle_schema = CycleSchema()
-    cycles_schema = CycleSchema(many=True)
-    symptom_schema = SymptomSchema()
-    symptom_list_schema = SymptomSchema(many=True)
-    reminder_schema = ReminderSchema()
-    reminder_list_schema = ReminderSchema(many=True)
-    user_schema = UserSchema()
+            # Generic HTTPExceptions (400/401/403/ etc.)
+            return jsonify({
+                'msg': getattr(e, 'description', 'HTTP error occurred'),
+                'error': str(e)
+            }), getattr(e, 'code', 500)
 
-    @app.route('/api/auth/register', methods=['POST'])
-    def register():
-        data = request.json or {}
-        username = data.get('username')
-        password = data.get('password')
-        if not username or not password:
-            return jsonify({"msg": "username & password required"}), 400
-        if User.query.filter_by(username=username).first():
-            return jsonify({"msg": "username already exists"}), 400
-        hashed = generate_password_hash(password)
-        user = User(username=username, password=hashed)
-        db.session.add(user)
-        db.session.commit()
-        return jsonify(user_schema.dump(user)), 201
+        # JWT errors (invalid/expired tokens)
+        if isinstance(e, JWTExtendedException):
+            return jsonify({
+                'msg': 'JWT error: invalid or expired token',
+                'error': str(e)
+            }), 401
 
-    @app.route('/api/auth/login', methods=['POST'])
-    def login():
-        data = request.json or {}
-        username = data.get('username')
-        password = data.get('password')
-        user = User.query.filter_by(username=username).first()
-        if not user or not check_password_hash(user.password, password):
-            return jsonify({"msg": "invalid credentials"}), 401
-        token = create_access_token(identity=str(user.id))
-        return jsonify({"access_token": token, "user": user_schema.dump(user)}), 200
+        # All other exceptions — internal server error
+        return jsonify({
+            'msg': 'Internal server error',
+            'error': str(e)
+        }), 500
 
-    # cycles
-    @app.route('/api/cycles', methods=['GET'])
-    @jwt_required()
-    def list_cycles():
-        user_id = get_jwt_identity()
-        cycles = Cycle.query.filter_by(user_id=user_id).order_by(Cycle.start_date.desc()).all()
-        return jsonify(cycles_schema.dump(cycles))
+    # ----------------------- 404 handler for API routes -----------------------
+    @app.errorhandler(NotFound)
+    def handle_404(e):
+        if request.path.startswith('/api/'):
+            return jsonify({
+                'msg': 'API route not found',
+                'error': str(e)
+            }), 404
+        return send_from_directory(app.static_folder, 'index.html')
 
-    @app.route('/api/cycles', methods=['POST'])
-    @jwt_required()
-    def add_cycle():
-        user_id = get_jwt_identity()
-        data = request.json or {}
-        start_date = data.get('start_date')
-        end_date = data.get('end_date')  # optional
-        notes = data.get('notes')
-        if not start_date:
-            return jsonify({"msg": "start_date required"}), 400
-        c = Cycle(user_id=user_id, start_date=datetime.fromisoformat(start_date).date(), end_date=(datetime.fromisoformat(end_date).date() if end_date else None), notes=notes)
-        db.session.add(c)
-        db.session.commit()
-        return jsonify(cycle_schema.dump(c)), 201
-
-    @app.route('/api/cycles/<int:cycle_id>', methods=['PUT'])
-    @jwt_required()
-    def update_cycle(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        data = request.json or {}
-        if 'start_date' in data:
-            c.start_date = datetime.fromisoformat(data['start_date']).date()
-        if 'end_date' in data:
-            c.end_date = datetime.fromisoformat(data['end_date']).date() if data['end_date'] else None
-        c.notes = data.get('notes', c.notes)
-        db.session.commit()
-        return cycle_schema.jsonify(c)
-
-    @app.route('/api/cycles/<int:cycle_id>', methods=['DELETE'])
-    @jwt_required()
-    def delete_cycle(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        db.session.delete(c)
-        db.session.commit()
-        return jsonify({"msg": "deleted"}), 200
-
-    # symptoms endpoints for a cycle
-    @app.route('/api/cycles/<int:cycle_id>/symptoms', methods=['GET'])
-    @jwt_required()
-    def list_symptoms(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        return jsonify(symptom_list_schema.dump(c.symptoms))
-
-    @app.route('/api/cycles/<int:cycle_id>/symptoms', methods=['POST'])
-    @jwt_required()
-    def add_symptom(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        data = request.json or {}
-        name = data.get('name')
-        severity = int(data.get('severity', 1))
-        if not name:
-            return jsonify({"msg": "name required"}), 400
-        s = Symptom(cycle_id=c.id, name=name, severity=severity)
-        db.session.add(s)
-        db.session.commit()
-        return jsonify(symptom_schema.dump(s)), 201
-
-    # reminders endpoints for a cycle
-    @app.route('/api/cycles/<int:cycle_id>/reminders', methods=['GET'])
-    @jwt_required()
-    def list_reminders(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        return jsonify(reminder_list_schema.dump(c.reminders))
-
-    @app.route('/api/cycles/<int:cycle_id>/reminders', methods=['POST'])
-    @jwt_required()
-    def add_reminder(cycle_id):
-        user_id = get_jwt_identity()
-        c = Cycle.query.filter_by(id=cycle_id, user_id=user_id).first_or_404()
-        data = request.json or {}
-        title = data.get('title')
-        scheduled_for = data.get('scheduled_for')
-        notes = data.get('notes')
-        if not title or not scheduled_for:
-            return jsonify({"msg": "title and scheduled_for required"}), 400
-        r = Reminder(cycle_id=c.id, title=title, scheduled_for=datetime.fromisoformat(scheduled_for), notes=notes)
-        db.session.add(r)
-        db.session.commit()
-        return jsonify(reminder_schema.dump(r)), 201
+    # Debug: Log all incoming requests and registered routes
+    def log_request():
+        print(f"[DEBUG] Incoming request: {request.method} {request.path}")
+    def log_routes(response):
+        if request.path.startswith('/api/'):
+            print(f"[DEBUG] Registered routes:")
+            for rule in app.url_map.iter_rules():
+                print(f"  {rule}")
+        return response
+    app.before_request(log_request)
+    app.after_request(log_routes)
 
     return app
-
-if __name__ == '__main__':
-    app = create_app()
-    with app.app_context():
-        db.create_all()
-    app.run(host='0.0.0.0', port=5000, debug=True)
+ 
+if __name__ == "__main__":
+    try:
+        print("Creating Flask app...")
+        app = create_app()
+        with app.app_context():
+            print("Creating database tables...")
+            db.create_all()
+        print("Starting Flask server on port 5000...")
+        app.run(host='0.0.0.0', port=5000, debug=False)  # ✅ Ensure debug is False
+    except Exception as e:
+        import traceback
+        print("App failed to start:", e)
+        traceback.print_exc()
